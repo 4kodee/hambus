@@ -1,0 +1,143 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HamBus: live Hamilton buses</title>
+<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+html,body,#map{height:100%;margin:0;font:15px system-ui,sans-serif}
+#panel{position:absolute;top:12px;left:12px;width:min(270px,calc(100% - 24px));box-sizing:border-box;background:#16181c;color:#fff;padding:12px;border-radius:10px;max-height:60%;overflow:auto}
+h1{font-size:18px;margin:0 0 8px}select{width:100%;padding:6px}p{margin:8px 0 0}
+.bus{background:#f2b705;color:#000;border:2px solid #000;border-radius:6px;padding:1px 6px;font-weight:700;cursor:pointer}
+</style></head><body><div id="map"></div>
+<div id="panel"><h1>HamBus</h1><select id="pick" aria-label="Route"><option value="">All routes</option></select>
+<button id="star" disabled>☆ Favourite this route</button>
+<p><label>Refresh every <select id="every" style="width:auto"><option value="5">5s</option><option value="10">10s</option><option value="15">15s</option><option value="30">30s</option><option value="60">60s</option></select></label></p>
+<p id="status">Loading routes…</p><p id="count"></p><div id="info">Tap a bus to ride along, or zoom in and tap a stop.</div></div>
+<script>
+const $ = id => document.getElementById(id), buses = new Map();
+let routes = {}, follow = null, favs = new Set(), every = 5;
+try {
+  favs = new Set(JSON.parse(localStorage.getItem('favs') || '[]'));
+  every = +localStorage.getItem('every') || 5;
+} catch {}
+const save = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const wanted = route => { const p = $('pick').value; return !p || (p === 'fav' ? favs.has(route) : route === p); };
+function fillRoutes(selected = '') {
+  const list = Object.entries(routes).sort((a, b) =>
+    favs.has(b[0]) - favs.has(a[0]) || a[1].n.localeCompare(b[1].n, 'en', { numeric: true }));
+  $('pick').replaceChildren(new Option('All routes', ''), new Option('★ My favourites', 'fav'),
+    ...list.map(([id, r]) => new Option((favs.has(id) ? '★ ' : '') + r.n + ' ' + r.name, id)));
+  $('pick').value = selected;
+}
+function apply() {
+  const p = $('pick').value, route = ['get','route'];
+  const only = !p ? null : p === 'fav' ? ['in', route, ['literal', [...favs]]] : ['==', route, p];
+  for (const id of ['lines','arrows','numbers']) map.setFilter(id, only);
+  const atStop = id => ['in', id, ['get','routes']];
+  const stopsOnly = !p ? null : p === 'fav' ? ['any', false, ...[...favs].map(atStop)] : atStop(p);
+  for (const id of ['stops','headings']) map.setFilter(id, stopsOnly);
+  $('star').disabled = !p || p === 'fav';
+  $('star').textContent = favs.has(p) ? '★ Remove favourite' : '☆ Favourite this route';
+  filter();
+}
+const map = new maplibregl.Map({ container: 'map', style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-79.8711, 43.2557], zoom: 12.5, pitch: 55, bearing: -20, hash: true });
+map.on('dragstart', () => follow = null);
+const num = id => routes[id]?.n || id || '?';
+function show(...lines) {
+  $('info').replaceChildren(...lines.map(t => Object.assign(document.createElement('p'), { textContent: t })));
+}
+map.on('load', async () => {
+  const net = await (await fetch('/api/network')).json();
+  routes = net.routes;
+  const fc = features => ({ type: 'geojson', data: { type: 'FeatureCollection', features } });
+  map.addSource('lines', fc(net.lines)); map.addSource('stops', fc(net.stops));
+  map.addLayer({ id: 'lines', type: 'line', source: 'lines', paint: { 'line-color': ['get','color'], 'line-width': 3 } });
+  map.addLayer({ id: 'stops', type: 'circle', source: 'stops', minzoom: 14,
+    paint: { 'circle-radius': 5, 'circle-color': '#fff', 'circle-stroke-width': 2 } });
+  const font = ['Noto Sans Regular'], halo = { 'text-halo-color': '#fff', 'text-halo-width': 2 };
+  map.addLayer({ id: 'arrows', type: 'symbol', source: 'lines', minzoom: 14,
+    layout: { 'symbol-placement': 'line', 'symbol-spacing': 90, 'text-field': '>', 'text-font': font,
+      'text-size': 18, 'text-keep-upright': false }, paint: halo });
+  map.addLayer({ id: 'numbers', type: 'symbol', source: 'lines', minzoom: 12,
+    layout: { 'symbol-placement': 'line', 'symbol-spacing': 250, 'text-field': ['get','n'], 'text-font': font,
+      'text-size': 14 }, paint: halo });
+  map.addLayer({ id: 'headings', type: 'symbol', source: 'stops', minzoom: 16,
+    layout: { 'text-field': ['get','serves'], 'text-font': font, 'text-size': 12,
+      'text-anchor': 'top', 'text-offset': [0, 0.8] }, paint: halo });
+  fillRoutes();
+  $('pick').onchange = apply;
+  $('star').onclick = () => {
+    const id = $('pick').value;
+    favs.has(id) ? favs.delete(id) : favs.add(id);
+    save('favs', JSON.stringify([...favs]));
+    fillRoutes(id); apply();
+  };
+  map.on('click', 'stops', async e => {
+    const { id, name, serves } = e.features[0].properties;
+    const goes = 'Stops here: ' + (serves || 'no scheduled routes').split('\n').join(', ');
+    try {
+      const list = await (await fetch('/api/arrivals?stop=' + encodeURIComponent(id))).json();
+      show(name, goes, ...(list.length ? list.map(a => `${num(a.route)} ${a.to}: ${a.min} min`) : ['No live predictions right now.']));
+    } catch { show(name, goes, 'Arrivals are unavailable. Try again shortly.'); }
+  });
+  let next = 0, busy = false;
+  $('every').value = every;
+  if (!$('every').value) $('every').value = every = 5;
+  $('every').onchange = () => { every = +$('every').value; save('every', every); next = Date.now() + every * 1000; };
+  setInterval(async () => {
+    const left = Math.ceil((next - Date.now()) / 1000);
+    $('count').textContent = busy || left <= 0 ? 'Checking for new data…' : `Next check in ${left}s`;
+    if (busy || left > 0) return;
+    busy = true;
+    try { await refresh(); } finally { busy = false; next = Date.now() + every * 1000; }
+  }, 250);
+});
+function filter() {
+  for (const b of buses.values()) b.el.style.display = wanted(b.data.route) ? '' : 'none';
+}
+async function refresh() {
+  let list;
+  try { const r = await fetch('/api/vehicles'); if (!r.ok) throw 0; list = await r.json(); }
+  catch { $('status').textContent = 'Live feed unavailable. Retrying.'; return; }
+  const seen = new Set();
+  for (const v of list) {
+    seen.add(v.id);
+    let b = buses.get(v.id);
+    if (!b) {
+      const el = Object.assign(document.createElement('button'), { className: 'bus' });
+      b = { el, data: v, marker: new maplibregl.Marker({ element: el }).setLngLat([v.lon, v.lat]).addTo(map) };
+      el.onclick = e => { e.stopPropagation(); follow = v.id; ride(b); };
+      buses.set(v.id, b);
+    }
+    const moved = v.lon !== b.data.lon || v.lat !== b.data.lat;
+    if (moved) {
+      const t = performance.now();
+      b.from = b.marker.getLngLat(); b.start = t;
+      b.dur = Math.min(30000, Math.max(5000, t - (b.last || t - 15000)));
+      b.last = t;
+    }
+    b.data = v;
+    b.el.textContent = num(v.route);
+    if (moved && follow === v.id) ride(b);
+  }
+  for (const [id, b] of buses) if (!seen.has(id)) { b.marker.remove(); buses.delete(id); }
+  filter();
+  const newest = list.reduce((m, v) => Math.max(m, v.time), 0);
+  $('status').textContent = list.length + ' buses reporting' +
+    (newest ? ', latest GPS ' + Math.max(0, Math.round(Date.now() / 1000 - newest)) + 's ago' : '');
+}
+function ride(b) {
+  const v = b.data;
+  show(`Route ${num(v.route)} to ${v.to || 'unknown'}`, v.label ? 'Bus ' + v.label : '');
+  map.easeTo({ center: [v.lon, v.lat], zoom: Math.max(map.getZoom(), 15), duration: 1500 });
+}
+(function glide(now) {
+  for (const b of buses.values()) if (b.from) {
+    const k = Math.min(1, ((now || 0) - b.start) / b.dur);
+    b.marker.setLngLat([b.from.lng + (b.data.lon - b.from.lng) * k, b.from.lat + (b.data.lat - b.from.lat) * k]);
+    if (k === 1) b.from = null;
+  }
+  requestAnimationFrame(glide);
+})();
+</script></body></html>
