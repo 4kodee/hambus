@@ -1,143 +1,519 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HamBus: live Hamilton buses</title>
-<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-<style>
-html,body,#map{height:100%;margin:0;font:15px system-ui,sans-serif}
-#panel{position:absolute;top:12px;left:12px;width:min(270px,calc(100% - 24px));box-sizing:border-box;background:#16181c;color:#fff;padding:12px;border-radius:10px;max-height:60%;overflow:auto}
-h1{font-size:18px;margin:0 0 8px}select{width:100%;padding:6px}p{margin:8px 0 0}
-.bus{background:#f2b705;color:#000;border:2px solid #000;border-radius:6px;padding:1px 6px;font-weight:700;cursor:pointer}
-</style></head><body><div id="map"></div>
-<div id="panel"><h1>HamBus</h1><select id="pick" aria-label="Route"><option value="">All routes</option></select>
-<button id="star" disabled>☆ Favourite this route</button>
-<p><label>Refresh every <select id="every" style="width:auto"><option value="5">5s</option><option value="10">10s</option><option value="15">15s</option><option value="30">30s</option><option value="60">60s</option></select></label></p>
-<p id="status">Loading routes…</p><p id="count"></p><div id="info">Tap a bus to ride along, or zoom in and tap a stop.</div></div>
-<script>
-const $ = id => document.getElementById(id), buses = new Map();
-let routes = {}, follow = null, favs = new Set(), every = 5;
-try {
-  favs = new Set(JSON.parse(localStorage.getItem('favs') || '[]'));
-  every = +localStorage.getItem('every') || 5;
-} catch {}
-const save = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
-const wanted = route => { const p = $('pick').value; return !p || (p === 'fav' ? favs.has(route) : route === p); };
-function fillRoutes(selected = '') {
-  const list = Object.entries(routes).sort((a, b) =>
-    favs.has(b[0]) - favs.has(a[0]) || a[1].n.localeCompare(b[1].n, 'en', { numeric: true }));
-  $('pick').replaceChildren(new Option('All routes', ''), new Option('★ My favourites', 'fav'),
-    ...list.map(([id, r]) => new Option((favs.has(id) ? '★ ' : '') + r.n + ' ' + r.name, id)));
-  $('pick').value = selected;
-}
-function apply() {
-  const p = $('pick').value, route = ['get','route'];
-  const only = !p ? null : p === 'fav' ? ['in', route, ['literal', [...favs]]] : ['==', route, p];
-  for (const id of ['lines','arrows','numbers']) map.setFilter(id, only);
-  const atStop = id => ['in', id, ['get','routes']];
-  const stopsOnly = !p ? null : p === 'fav' ? ['any', false, ...[...favs].map(atStop)] : atStop(p);
-  for (const id of ['stops','headings']) map.setFilter(id, stopsOnly);
-  $('star').disabled = !p || p === 'fav';
-  $('star').textContent = favs.has(p) ? '★ Remove favourite' : '☆ Favourite this route';
-  filter();
-}
-const map = new maplibregl.Map({ container: 'map', style: 'https://tiles.openfreemap.org/styles/liberty',
-  center: [-79.8711, 43.2557], zoom: 12.5, pitch: 55, bearing: -20, hash: true });
-map.on('dragstart', () => follow = null);
-const num = id => routes[id]?.n || id || '?';
-function show(...lines) {
-  $('info').replaceChildren(...lines.map(t => Object.assign(document.createElement('p'), { textContent: t })));
-}
-map.on('load', async () => {
-  const net = await (await fetch('/api/network')).json();
-  routes = net.routes;
-  const fc = features => ({ type: 'geojson', data: { type: 'FeatureCollection', features } });
-  map.addSource('lines', fc(net.lines)); map.addSource('stops', fc(net.stops));
-  map.addLayer({ id: 'lines', type: 'line', source: 'lines', paint: { 'line-color': ['get','color'], 'line-width': 3 } });
-  map.addLayer({ id: 'stops', type: 'circle', source: 'stops', minzoom: 14,
-    paint: { 'circle-radius': 5, 'circle-color': '#fff', 'circle-stroke-width': 2 } });
-  const font = ['Noto Sans Regular'], halo = { 'text-halo-color': '#fff', 'text-halo-width': 2 };
-  map.addLayer({ id: 'arrows', type: 'symbol', source: 'lines', minzoom: 14,
-    layout: { 'symbol-placement': 'line', 'symbol-spacing': 90, 'text-field': '>', 'text-font': font,
-      'text-size': 18, 'text-keep-upright': false }, paint: halo });
-  map.addLayer({ id: 'numbers', type: 'symbol', source: 'lines', minzoom: 12,
-    layout: { 'symbol-placement': 'line', 'symbol-spacing': 250, 'text-field': ['get','n'], 'text-font': font,
-      'text-size': 14 }, paint: halo });
-  map.addLayer({ id: 'headings', type: 'symbol', source: 'stops', minzoom: 16,
-    layout: { 'text-field': ['get','serves'], 'text-font': font, 'text-size': 12,
-      'text-anchor': 'top', 'text-offset': [0, 0.8] }, paint: halo });
-  fillRoutes();
-  $('pick').onchange = apply;
-  $('star').onclick = () => {
-    const id = $('pick').value;
-    favs.has(id) ? favs.delete(id) : favs.add(id);
-    save('favs', JSON.stringify([...favs]));
-    fillRoutes(id); apply();
-  };
-  map.on('click', 'stops', async e => {
-    const { id, name, serves } = e.features[0].properties;
-    const goes = 'Stops here: ' + (serves || 'no scheduled routes').split('\n').join(', ');
-    try {
-      const list = await (await fetch('/api/arrivals?stop=' + encodeURIComponent(id))).json();
-      show(name, goes, ...(list.length ? list.map(a => `${num(a.route)} ${a.to}: ${a.min} min`) : ['No live predictions right now.']));
-    } catch { show(name, goes, 'Arrivals are unavailable. Try again shortly.'); }
-  });
-  let next = 0, busy = false;
-  $('every').value = every;
-  if (!$('every').value) $('every').value = every = 5;
-  $('every').onchange = () => { every = +$('every').value; save('every', every); next = Date.now() + every * 1000; };
-  setInterval(async () => {
-    const left = Math.ceil((next - Date.now()) / 1000);
-    $('count').textContent = busy || left <= 0 ? 'Checking for new data…' : `Next check in ${left}s`;
-    if (busy || left > 0) return;
-    busy = true;
-    try { await refresh(); } finally { busy = false; next = Date.now() + every * 1000; }
-  }, 250);
-});
-function filter() {
-  for (const b of buses.values()) b.el.style.display = wanted(b.data.route) ? '' : 'none';
-}
-async function refresh() {
-  let list;
-  try { const r = await fetch('/api/vehicles'); if (!r.ok) throw 0; list = await r.json(); }
-  catch { $('status').textContent = 'Live feed unavailable. Retrying.'; return; }
-  const seen = new Set();
-  for (const v of list) {
-    seen.add(v.id);
-    let b = buses.get(v.id);
-    if (!b) {
-      const el = Object.assign(document.createElement('button'), { className: 'bus' });
-      b = { el, data: v, marker: new maplibregl.Marker({ element: el }).setLngLat([v.lon, v.lat]).addTo(map) };
-      el.onclick = e => { e.stopPropagation(); follow = v.id; ride(b); };
-      buses.set(v.id, b);
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>HamBus — Live 3D HSR Map</title>
+  <link href="https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.js"></script>
+  <style>
+    :root {
+      --bg: #0c0f14;
+      --panel: rgba(16, 20, 28, 0.86);
+      --panel-border: rgba(255, 255, 255, 0.14);
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #f2b705;
+      --row-border: rgba(255, 255, 255, 0.08);
     }
-    const moved = v.lon !== b.data.lon || v.lat !== b.data.lat;
-    if (moved) {
-      const t = performance.now();
-      b.from = b.marker.getLngLat(); b.start = t;
-      b.dur = Math.min(30000, Math.max(5000, t - (b.last || t - 15000)));
-      b.last = t;
+    body.light-ui {
+      --panel: rgba(255, 255, 255, 0.9);
+      --panel-border: rgba(15, 23, 42, 0.14);
+      --text: #0f172a;
+      --muted: #475569;
+      --row-border: rgba(15, 23, 42, 0.1);
     }
-    b.data = v;
-    b.el.textContent = num(v.route);
-    if (moved && follow === v.id) ride(b);
-  }
-  for (const [id, b] of buses) if (!seen.has(id)) { b.marker.remove(); buses.delete(id); }
-  filter();
-  const newest = list.reduce((m, v) => Math.max(m, v.time), 0);
-  $('status').textContent = list.length + ' buses reporting' +
-    (newest ? ', latest GPS ' + Math.max(0, Math.round(Date.now() / 1000 - newest)) + 's ago' : '');
-}
-function ride(b) {
-  const v = b.data;
-  show(`Route ${num(v.route)} to ${v.to || 'unknown'}`, v.label ? 'Bus ' + v.label : '');
-  map.easeTo({ center: [v.lon, v.lat], zoom: Math.max(map.getZoom(), 15), duration: 1500 });
-}
-(function glide(now) {
-  for (const b of buses.values()) if (b.from) {
-    const k = Math.min(1, ((now || 0) - b.start) / b.dur);
-    b.marker.setLngLat([b.from.lng + (b.data.lon - b.from.lng) * k, b.from.lat + (b.data.lat - b.from.lat) * k]);
-    if (k === 1) b.from = null;
-  }
-  requestAnimationFrame(glide);
-})();
-</script></body></html>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); overflow: hidden; }
+    #map { width: 100vw; height: 100vh; }
+
+    /* Top bar */
+    .topbar {
+      position: fixed; top: 12px; left: 12px; right: 12px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      z-index: 20; pointer-events: none;
+    }
+    .pill {
+      pointer-events: auto;
+      display: flex; align-items: center; gap: 8px;
+      background: var(--panel);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--panel-border);
+      border-radius: 999px;
+      padding: 8px 14px;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.28);
+      font-size: 13px;
+    }
+    .brand { font-weight: 800; letter-spacing: 0.2px; }
+    .brand span { color: var(--accent); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+    .dot.warn { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
+
+    .btn {
+      pointer-events: auto;
+      background: var(--panel);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      color: var(--text);
+      border: 1px solid var(--panel-border);
+      border-radius: 10px;
+      padding: 8px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 8px 22px rgba(0,0,0,0.22);
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn.active { border-color: var(--accent); color: var(--accent); }
+
+    /* Collapsible menu drawer */
+    .drawer {
+      position: fixed; top: 62px; left: 12px;
+      width: min(330px, calc(100vw - 24px));
+      background: var(--panel);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--panel-border);
+      border-radius: 16px;
+      padding: 14px;
+      z-index: 20;
+      box-shadow: 0 16px 40px rgba(0,0,0,0.35);
+      display: none;
+    }
+    .drawer.open { display: block; }
+    .drawer-section { margin-bottom: 12px; }
+    .drawer-section:last-child { margin-bottom: 0; }
+    .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 6px; font-weight: 700; }
+    input[type="search"], select {
+      width: 100%;
+      background: rgba(127,127,127,0.14);
+      color: var(--text);
+      border: 1px solid var(--panel-border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 13px;
+      outline: none;
+    }
+    select option { background: #161b24; color: #f3f4f6; }
+    .toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .chip {
+      display: flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 8px; border-radius: 10px;
+      border: 1px solid var(--panel-border);
+      background: rgba(127,127,127,0.1);
+      color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .chip.on { border-color: var(--accent); background: rgba(242,183,5,0.16); }
+
+    /* Bottom controls */
+    .bottom-actions {
+      position: fixed; right: 12px; bottom: 44px;
+      display: flex; flex-direction: column; gap: 8px; z-index: 15;
+    }
+    .footer-note {
+      position: fixed; bottom: 10px; left: 12px;
+      background: var(--panel); border: 1px solid var(--panel-border);
+      padding: 5px 10px; border-radius: 999px;
+      font-size: 11px; color: var(--muted); z-index: 15;
+    }
+
+    /* Popups */
+    .maplibregl-popup-content {
+      background: #141923; color: #f3f4f6; border-radius: 14px;
+      padding: 12px 14px; border: 1px solid rgba(255,255,255,0.16);
+      min-width: 225px; box-shadow: 0 14px 32px rgba(0,0,0,0.45);
+    }
+    .maplibregl-popup-tip { border-top-color: #141923 !important; }
+    .popup-title { font-weight: 700; font-size: 14px; margin-bottom: 6px; }
+    .popup-sub { color: #9ca3af; font-size: 12px; margin-bottom: 6px; }
+    .popup-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 13px; padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.08); }
+    .popup-row:last-child { border-bottom: none; }
+    .badge { background: rgba(242,183,5,0.18); color: #f2b705; border: 1px solid rgba(242,183,5,0.35); border-radius: 6px; padding: 1px 6px; font-weight: 700; font-size: 11px; }
+    .eta { color: #f2b705; font-weight: 700; white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div class="topbar">
+    <div style="display:flex; gap:8px; align-items:center;">
+      <button class="btn" id="menuBtn" aria-expanded="false">☰ Menu</button>
+      <div class="pill">
+        <span class="brand">Ham<span>Bus</span></span>
+        <span class="dot" id="liveDot"></span>
+        <span id="status" style="color:var(--muted); font-size:12px;">Starting…</span>
+      </div>
+    </div>
+    <button class="btn" id="refreshBtn" title="Refresh now">↻</button>
+  </div>
+
+  <aside class="drawer" id="drawer">
+    <div class="drawer-section">
+      <div class="label">Find &amp; Filter Route</div>
+      <input type="search" id="routeSearch" placeholder="Search e.g. King, B-Line, 10…" autocomplete="off" />
+      <div style="height:8px;"></div>
+      <select id="routeFilter">
+        <option value="">All HSR Routes</option>
+      </select>
+    </div>
+
+    <div class="drawer-section">
+      <div class="label">Map &amp; Layers</div>
+      <div class="toggles">
+        <button class="chip on" id="stopsToggle">Stops: On</button>
+        <button class="chip" id="themeToggle">Map: Dark</button>
+        <button class="chip on" id="pauseToggle">Live: On</button>
+        <button class="chip" id="resetCamBtn">Reset 3D View</button>
+      </div>
+    </div>
+  </aside>
+
+  <div class="bottom-actions">
+    <button class="btn" id="locateBtn" title="Center on my location">📍 Near Me</button>
+  </div>
+
+  <div class="footer-note">Hamilton Open Data • Not affiliated with HSR</div>
+
+  <script>
+    const STYLES = {
+      dark: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      light: 'https://tiles.openfreemap.org/styles/liberty'
+    };
+    const DEFAULT_CAM = { center: [-79.8711, 43.2557], zoom: 13.6, pitch: 60, bearing: -16 };
+
+    let currentTheme = 'dark';
+    let showStops = true;
+    let paused = false;
+    let selectedRoute = '';
+    let allRoutes = [];
+    let net = { routes: {}, lines: [], stops: [] };
+    let prevPositions = new Map();
+    let lastVehicles = [];
+    let userMarker = null;
+
+    const map = new maplibregl.Map({
+      container: 'map',
+      style: STYLES[currentTheme],
+      ...DEFAULT_CAM,
+      antialias: true
+    });
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
+
+    function busPolygon(lon, lat, bearingDeg, scale = 1) {
+      const halfLen = 10.5 * scale;
+      const halfWid = 3.9 * scale;
+      const rad = (bearingDeg * Math.PI) / 180;
+      const cosB = Math.cos(rad), sinB = Math.sin(rad);
+      const mPerLat = 111320;
+      const mPerLon = 111320 * Math.cos((lat * Math.PI) / 180);
+
+      const corners = [
+        [-halfWid, -halfLen],
+        [ halfWid, -halfLen],
+        [ halfWid,  halfLen],
+        [-halfWid,  halfLen],
+        [-halfWid, -halfLen]
+      ].map(([x, y]) => {
+        const rx = x * cosB + y * sinB;
+        const ry = -x * sinB + y * cosB;
+        return [lon + rx / mPerLon, lat + ry / mPerLat];
+      });
+      return [corners];
+    }
+
+    function calcBearing(lon1, lat1, lon2, lat2) {
+      const dLon = ((lon2 - lon1) * Math.PI) / 180;
+      const y = Math.sin(dLon) * Math.cos((lat2 * Math.PI) / 180);
+      const x =
+        Math.cos((lat1 * Math.PI) / 180) * Math.sin((lat2 * Math.PI) / 180) -
+        Math.sin((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.cos(dLon);
+      return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+    }
+
+    function applyFilter() {
+      const filter = selectedRoute ? ['==', ['get', 'route'], selectedRoute] : null;
+      if (map.getLayer('route-lines')) map.setFilter('route-lines', filter);
+      renderBuses();
+    }
+
+    function renderNetworkLayers() {
+      const routeSrc = map.getSource('routes');
+      const stopSrc = map.getSource('stops');
+      if (routeSrc) routeSrc.setData({ type: 'FeatureCollection', features: net.lines });
+      if (stopSrc) stopSrc.setData({ type: 'FeatureCollection', features: net.stops });
+      if (map.getLayer('stop-dots')) {
+        map.setLayoutProperty('stop-dots', 'visibility', showStops ? 'visible' : 'none');
+      }
+      applyFilter();
+    }
+
+    function renderBuses() {
+      const busSrc = map.getSource('buses');
+      const roofSrc = map.getSource('bus-roofs');
+      if (!busSrc || !roofSrc) return;
+
+      const bodyFeatures = [];
+      const roofFeatures = [];
+
+      for (const b of lastVehicles) {
+        if (selectedRoute && b.route !== selectedRoute) continue;
+        const prev = prevPositions.get(b.id);
+        let heading = prev?.heading ?? 0;
+        if (prev && (Math.abs(b.lon - prev.lon) > 0.00005 || Math.abs(b.lat - prev.lat) > 0.00005)) {
+          heading = calcBearing(prev.lon, prev.lat, b.lon, b.lat);
+        }
+        prevPositions.set(b.id, { lon: b.lon, lat: b.lat, heading });
+
+        const routeInfo = net.routes[b.route] || {};
+        const props = {
+          id: b.id,
+          label: b.label || b.id,
+          route: b.route,
+          routeNum: routeInfo.n || b.route,
+          to: b.to || '',
+          color: routeInfo.color || '#f2b705',
+          height: 11.5
+        };
+
+        bodyFeatures.push({
+          type: 'Feature',
+          properties: props,
+          geometry: { type: 'Polygon', coordinates: busPolygon(b.lon, b.lat, heading, 1) }
+        });
+        roofFeatures.push({
+          type: 'Feature',
+          properties: { ...props, base: 11.5, height: 12.6 },
+          geometry: { type: 'Polygon', coordinates: busPolygon(b.lon, b.lat, heading, 0.72) }
+        });
+      }
+
+      busSrc.setData({ type: 'FeatureCollection', features: bodyFeatures });
+      roofSrc.setData({ type: 'FeatureCollection', features: roofFeatures });
+
+      const t = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+      document.getElementById('status').textContent = paused
+        ? `Paused • ${bodyFeatures.length} buses`
+        : `${bodyFeatures.length} live • ${t}`;
+    }
+
+    function addOverlayLayers() {
+      if (!map.getSource('routes')) {
+        map.addSource('routes', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      }
+      if (!map.getSource('stops')) {
+        map.addSource('stops', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      }
+      if (!map.getSource('buses')) {
+        map.addSource('buses', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      }
+      if (!map.getSource('bus-roofs')) {
+        map.addSource('bus-roofs', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      }
+
+      if (!map.getLayer('route-lines')) {
+        map.addLayer({
+          id: 'route-lines',
+          type: 'line',
+          source: 'routes',
+          paint: {
+            'line-color': ['coalesce', ['get', 'color'], '#f2b705'],
+            'line-width': ['interpolate', ['linear'], ['zoom'], 10, 1.4, 15, 4.2],
+            'line-opacity': currentTheme === 'dark' ? 0.5 : 0.65
+          }
+        });
+      }
+
+      if (!map.getLayer('stop-dots')) {
+        map.addLayer({
+          id: 'stop-dots',
+          type: 'circle',
+          source: 'stops',
+          minzoom: 13,
+          paint: {
+            'circle-radius': ['interpolate', ['linear'], ['zoom'], 13, 2.8, 16, 6],
+            'circle-color': '#ffffff',
+            'circle-stroke-width': 2,
+            'circle-stroke-color': '#0f172a'
+          }
+        });
+      }
+
+      if (!map.getLayer('buses-3d')) {
+        map.addLayer({
+          id: 'buses-3d',
+          type: 'fill-extrusion',
+          source: 'buses',
+          paint: {
+            'fill-extrusion-color': ['get', 'color'],
+            'fill-extrusion-height': ['get', 'height'],
+            'fill-extrusion-base': 0,
+            'fill-extrusion-opacity': 0.96
+          }
+        });
+      }
+
+      if (!map.getLayer('buses-roof-3d')) {
+        map.addLayer({
+          id: 'buses-roof-3d',
+          type: 'fill-extrusion',
+          source: 'bus-roofs',
+          paint: {
+            'fill-extrusion-color': '#ffffff',
+            'fill-extrusion-height': ['get', 'height'],
+            'fill-extrusion-base': ['get', 'base'],
+            'fill-extrusion-opacity': 0.85
+          }
+        });
+      }
+
+      renderNetworkLayers();
+    }
+
+    function populateRouteOptions(query = '') {
+      const sel = document.getElementById('routeFilter');
+      const q = query.trim().toLowerCase();
+      const filtered = allRoutes.filter(([id, r]) =>
+        !q || `${r.n} ${r.name}`.toLowerCase().includes(q)
+      );
+      sel.innerHTML = '<option value="">All HSR Routes</option>';
+      for (const [id, r] of filtered) {
+        const opt = document.createElement('option');
+        opt.value = id;
+        opt.textContent = `${r.n} — ${r.name}`;
+        if (id === selectedRoute) opt.selected = true;
+        sel.appendChild(opt);
+      }
+    }
+
+    async function loadNetwork() {
+      const res = await fetch('/api/network');
+      net = await res.json();
+      allRoutes = Object.entries(net.routes).sort((a, b) =>
+        a[1].n.localeCompare(b[1].n, undefined, { numeric: true })
+      );
+      populateRouteOptions();
+      renderNetworkLayers();
+    }
+
+    async function fetchVehicles() {
+      const dot = document.getElementById('liveDot');
+      try {
+        const res = await fetch('/api/vehicles');
+        if (!res.ok) throw new Error();
+        lastVehicles = await res.json();
+        dot.classList.remove('warn');
+        renderBuses();
+      } catch {
+        dot.classList.add('warn');
+        document.getElementById('status').textContent = 'Feed hiccup • retrying';
+      }
+    }
+
+    map.on('load', async () => {
+      addOverlayLayers();
+
+      map.on('click', 'stop-dots', async (e) => {
+        const p = e.features[0].properties;
+        const coords = e.features[0].geometry.coordinates.slice();
+        const popup = new maplibregl.Popup({ offset: 8 })
+          .setLngLat(coords)
+          .setHTML(`<div class="popup-title">${p.name}</div><div class="popup-sub">Loading live arrivals…</div>`)
+          .addTo(map);
+        try {
+          const res = await fetch('/api/arrivals?stop=' + encodeURIComponent(p.id));
+          const list = await res.json();
+          if (!list.length) {
+            popup.setHTML(`<div class="popup-title">${p.name}</div><div class="popup-sub">No upcoming live trips</div>`);
+            return;
+          }
+          const rows = list.map(a => {
+            const rn = net.routes[a.route]?.n || a.route;
+            const eta = a.min <= 0 ? 'Due' : `${a.min} min`;
+            return `<div class="popup-row"><span><span class="badge">${rn}</span> ${a.to}</span><span class="eta">${eta}</span></div>`;
+          }).join('');
+          popup.setHTML(`<div class="popup-title">${p.name}</div>${rows}`);
+        } catch {
+          popup.setHTML(`<div class="popup-title">${p.name}</div><div class="popup-sub">Could not load arrivals</div>`);
+        }
+      });
+
+      map.on('click', 'buses-3d', (e) => {
+        const p = e.features[0].properties;
+        new maplibregl.Popup({ offset: 12 })
+          .setLngLat(e.lngLat)
+          .setHTML(`<div class="popup-title"><span class="badge">${p.routeNum}</span> ${p.to || 'In service'}</div><div class="popup-sub">Bus #${p.label}</div>`)
+          .addTo(map);
+      });
+
+      for (const layer of ['stop-dots', 'buses-3d']) {
+        map.on('mouseenter', layer, () => map.getCanvas().style.cursor = 'pointer');
+        map.on('mouseleave', layer, () => map.getCanvas().style.cursor = '');
+      }
+
+      await loadNetwork();
+      await fetchVehicles();
+      setInterval(() => { if (!paused) fetchVehicles(); }, 8000);
+    });
+
+    // Menu & UI wiring
+    const drawer = document.getElementById('drawer');
+    const menuBtn = document.getElementById('menuBtn');
+    menuBtn.addEventListener('click', () => {
+      const open = drawer.classList.toggle('open');
+      menuBtn.setAttribute('aria-expanded', String(open));
+      menuBtn.classList.toggle('active', open);
+    });
+
+    document.getElementById('routeSearch').addEventListener('input', (e) => populateRouteOptions(e.target.value));
+    document.getElementById('routeFilter').addEventListener('change', (e) => {
+      selectedRoute = e.target.value;
+      applyFilter();
+    });
+
+    document.getElementById('stopsToggle').addEventListener('click', (e) => {
+      showStops = !showStops;
+      e.currentTarget.classList.toggle('on', showStops);
+      e.currentTarget.textContent = showStops ? 'Stops: On' : 'Stops: Off';
+      if (map.getLayer('stop-dots')) {
+        map.setLayoutProperty('stop-dots', 'visibility', showStops ? 'visible' : 'none');
+      }
+    });
+
+    document.getElementById('themeToggle').addEventListener('click', (e) => {
+      currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
+      document.body.classList.toggle('light-ui', currentTheme === 'light');
+      e.currentTarget.textContent = currentTheme === 'dark' ? 'Map: Dark' : 'Map: Light';
+      map.setStyle(STYLES[currentTheme]);
+      map.once('style.load', addOverlayLayers);
+    });
+
+    document.getElementById('pauseToggle').addEventListener('click', (e) => {
+      paused = !paused;
+      e.currentTarget.classList.toggle('on', !paused);
+      e.currentTarget.textContent = paused ? 'Live: Paused' : 'Live: On';
+      if (!paused) fetchVehicles();
+    });
+
+    document.getElementById('resetCamBtn').addEventListener('click', () => {
+      map.easeTo({ ...DEFAULT_CAM, duration: 700 });
+    });
+
+    document.getElementById('refreshBtn').addEventListener('click', fetchVehicles);
+
+    document.getElementById('locateBtn').addEventListener('click', () => {
+      if (!navigator.geolocation) return;
+      navigator.geolocation.getCurrentPosition(({ coords }) => {
+        const lngLat = [coords.longitude, coords.latitude];
+        if (!userMarker) {
+          userMarker = new maplibregl.Marker({ color: '#38bdf8' }).setLngLat(lngLat).addTo(map);
+        } else {
+          userMarker.setLngLat(lngLat);
+        }
+        map.easeTo({ center: lngLat, zoom: 15.2, duration: 700 });
+      });
+    });
+  </script>
+</body>
+</html>
+
