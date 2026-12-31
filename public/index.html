@@ -19,6 +19,7 @@ header{display:flex;justify-content:space-between;align-items:center}header h1{m
 <div id="body"><input id="search" list="names" placeholder="Search for a stop" aria-label="Search for a stop"><datalist id="names"></datalist><select id="pick" aria-label="Route"><option value="">All routes</option></select>
 <button id="star" disabled>☆ Favourite this route</button>
 <p><label>Refresh every <select id="every" style="width:auto"><option value="5">5s</option><option value="10">10s</option><option value="15">15s</option><option value="30">30s</option><option value="60">60s</option></select></label></p>
+<p><select id="dir" style="width:100%" aria-label="Direction"><option value="">Both directions</option><option value="in">Toward downtown / GO Centre</option><option value="out">Outbound, away from downtown</option></select></p>
 <p id="status">Loading routes…</p><p id="count"></p><div id="info">Tap a bus to ride along, or zoom in and tap a stop.</div></div></div>
 <script>
 const $ = id => document.getElementById(id), buses = new Map();
@@ -48,14 +49,17 @@ function fillRoutes(selected = '') {
     group('HSR', 'hsr'), group('GO Transit', 'go'));
   $('pick').value = selected;
 }
+const dirOk = d => !$('dir').value || d === $('dir').value;
 function apply() {
   const p = $('pick').value, route = ['get','route'];
   const agency = ['==', ['get','agency'], p];
   const only = !p ? null : isGroup(p) ? agency : p === 'fav' ? ['in', route, ['literal', [...favs]]] : ['==', route, p];
-  for (const id of ['lines','arrows','numbers']) map.setFilter(id, only);
+  const d = $('dir').value;
+  const both = (a, b) => a && b ? ['all', a, b] : a || b;
+  for (const id of ['lines','arrows','numbers']) map.setFilter(id, both(only, d ? ['==', ['get','dir'], d] : null));
   const atStop = id => ['in', id, ['get','routes']];
   const stopsOnly = !p ? null : isGroup(p) ? agency : p === 'fav' ? ['any', false, ...[...favs].map(atStop)] : atStop(p);
-  for (const id of ['stops','headings']) map.setFilter(id, stopsOnly);
+  for (const id of ['stops','headings']) map.setFilter(id, both(stopsOnly, d ? ['in', d, ['get','dirs']] : null));
   $('star').disabled = !p || p === 'fav' || isGroup(p);
   $('star').textContent = favs.has(p) ? '★ Remove favourite' : '☆ Favourite this route';
   filter();
@@ -92,6 +96,7 @@ map.on('load', async () => {
       'text-anchor': 'top', 'text-offset': [0, 0.8] }, paint: halo });
   fillRoutes();
   $('pick').onchange = apply;
+  $('dir').onchange = apply;
   $('star').onclick = () => {
     const id = $('pick').value;
     favs.has(id) ? favs.delete(id) : favs.add(id);
@@ -134,7 +139,7 @@ map.on('load', async () => {
   }, 250);
 });
 function filter() {
-  for (const b of buses.values()) b.el.style.display = wanted(b.data.route) ? '' : 'none';
+  for (const b of buses.values()) b.el.style.display = wanted(b.data.route) && dirOk(b.data.dir) ? '' : 'none';
 }
 async function refresh() {
   let list;
@@ -183,7 +188,7 @@ function draw3d() {
   const view = map.getBounds(), features = [];
   for (const b of buses.values()) {
     const at = b.marker.getLngLat();
-    if (!wanted(b.data.route) || !view.contains(at)) continue;
+    if (!wanted(b.data.route) || !dirOk(b.data.dir) || !view.contains(at)) continue;
     const color = agencyOf(b.data.route) === 'go' ? '#1f8a4c' : '#f2b705';
     features.push(box(b, at, 18, 5, 0, 1, 3, color), box(b, at, 17.6, 4.8, 0, 3, 4.6, '#20252b'),
       box(b, at, 18, 5, 0, 4.6, 5.6, color), box(b, at, .5, 4.2, 9, 2.5, 4.6, '#9fd8ff'));
